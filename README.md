@@ -113,7 +113,7 @@ queue, so a missing pack stops the whole workflow, not just its own feature:
 | Pack | Needed for |
 | --- | --- |
 | `ComfyUI_JoyAI_Echo_GGUF_Nodes` | the LLM prompt writer — **ships in this repo's release zip**, modified with attribution (see its NOTICE). Use that copy, not upstream: the workflow drives inputs upstream does not have. |
-| [ComfyUI-H3-Motion-Context](https://github.com/NikoDemon80/ComfyUI-H3-Motion-Context) | `continuity=context_pin`, the shipped default |
+| [ComfyUI-H3-Motion-Context](https://github.com/NikoDemon80/ComfyUI-H3-Motion-Context) | `continuity=context_pin`, the shipped default — any version from 2.8.0 on: 0.3.1 on old cores, 0.4.0+ (incl. 0.7.1) on ComfyUI 0.34+ |
 | [RES4LYF](https://github.com/ClownsharkBatwing/RES4LYF) | the `beta57` scheduler the full workflow ships with |
 | ComfyUI-sol-attn + comfyui-minimax-h3-blockcache-T8 | the VRAM/SPEED patch switches |
 | [ComfyUI-Custom-Scripts](https://github.com/pythongosssss/ComfyUI-Custom-Scripts) | the on-canvas script preview |
@@ -124,6 +124,37 @@ one-widget change or node deletion for each. Highlights: no RES4LYF → set
 no Motion-Context → `continuity=first_frame`.
 
 ---
+
+## 2.8.0 - Motion-Context 0.4.0–0.7.x supported
+
+- **`context_pin` now works with every current Motion-Context version.**
+  2.7.2 refused 0.4.0+ outright in the pre-flight ("install 0.3.1"). That
+  refusal stood in for a bug in THIS pack: Motion-Context 0.4.0+ carries
+  the pinned audio as a keyframe with its own `audio_latent`, while this
+  pack's `extra_conds` override rebuilt `cond_audio_latents` from the
+  references alone - the layout's audio-keyframe rows then had no latents
+  and the chain died at the shot-2 boundary with
+  `shape mismatch [882, 32] vs [956, 32]`. The override now defers to the
+  core's own `_cond_latents` arithmetic (ComfyUI 0.34+), the exact function
+  that packed the rows, so the two can no longer disagree; the older-core
+  fallback was extended to match.
+- **The pre-flight refuses by composition, not by version.** It still runs
+  Motion-Context's own layout probe before any sampling (`_ensure_layout_patch`
+  on 0.3.1; `_ensure_layout_ok` on 0.4+, whose contract check itself rejects
+  pre-0.34 cores by name), and additionally refuses the 0.4+-on-pre-0.34
+  combination by name, since that is the one core that does not compose
+  keyframes + references itself. Nothing else is refused - 0.7.1, and later
+  0.4.x-line releases, run on ComfyUI 0.34+.
+- **A Motion-Context install no longer implies a conflict.** 0.4.0 dropped
+  both runtime patches - it verifies the core's layout contract and touches
+  nothing. The `seamless_tail` interior-anchor refusal now fires only when
+  the installed Motion-Context actually owns the layout patch (0.3.x on a
+  pre-0.34 core); on 0.34+ the anchors are native and the packs coexist.
+- The `apply()` call contract is unchanged from 0.3.1 through 0.7.1 (same
+  kwargs, same `(conditioning, trim_frames)` return), and 0.7.1's timeline
+  audio leaves this pack's `minimax_refs` untouched. The
+  `_h3_motion_context_payload_patch` marker ABI stays declared so mixed
+  0.3.x-era installs keep coexisting by load order.
 
 ## 2.7.2 - the actual reason Manager could not serve 2.7.0 or 2.7.1
 
@@ -1708,7 +1739,7 @@ This is also why `seed_per_shot` should stay ON - see the settings table.
 | --- | --- | --- |
 | `shot_count` | `0` | The TOTAL number of shots, **not** shots per prompt. `0` = one shot per `---` block in the script. A number forces that total: extra blocks are dropped, a short script repeats its last block. |
 | `seed_per_shot` | `ON` | Derives a distinct seed per shot. **Leave this ON.** Measured: per-shot seeds *hold* the face; reusing one seed for every shot drifted both face and voice. |
-| `continuity` | `context_pin` | `first_frame` (no deps), `context_pin` (needs Motion-Context), `flf_chain` (hard boundary-plate mode; requires plates, and raises an error without them). `seamless`/`seamless_tail` are legacy comparison modes: `seamless` is a soft latent-only pin that often reads as a cut; `seamless_tail` conflicts with Motion-Context and stops up front when that pack is installed. |
+| `continuity` | `context_pin` | `first_frame` (no deps), `context_pin` (needs Motion-Context), `flf_chain` (hard boundary-plate mode; requires plates, and raises an error without them). `seamless`/`seamless_tail` are legacy comparison modes: `seamless` is a soft latent-only pin that often reads as a cut; `seamless_tail` needs interior anchors and stops up front when the installed Motion-Context owns that patch site (a 0.3.x install on a pre-0.34 core - Motion-Context 0.4+ patches nothing, and ComfyUI 0.34+ places the anchors natively, so both coexist). |
 | `chain_gain_control` | - | Set to `flatten` on chains past about 5 shots. Seam texture ratchets roughly 1.3x per join - each shot sharpens the one after it - and `flatten` stops the compounding. |
 | `color_level` | `off` | `off` / `mvgd` / `scene`. Levels each shot's colour and exposure statistics to shot 1's *settled tail* - a fixed reference, because matching each shot to its neighbour re-accumulates drift. Not needed when chaining by latents; reach for it if a long chain drifts warm or cool. |
 | `self_anchor_voice` | - | Feeds shot 1's own rendered audio forward as the voice reference for later shots, so the voice identity established in shot 1 is what later shots match. |

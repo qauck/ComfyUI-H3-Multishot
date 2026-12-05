@@ -33,6 +33,14 @@ def _find_gguf_loader():
     for mod in list(sys.modules.values()):
         if mod is None:
             continue
+        # Only ComfyUI-GGUF defines these arch sets, so don't hasattr() every
+        # loaded module: transformers v5 lazy alias modules warn-log every
+        # attribute probe (hundreds of [transformers] startup warnings) and
+        # force-import the image-processor module behind each one. ComfyUI
+        # imports node packs under names containing the pack folder, so a
+        # normal install always has "gguf" in the module name.
+        if "gguf" not in (getattr(mod, "__name__", "") or "").lower():
+            continue
         try:
             if (hasattr(mod, "IMG_ARCH_LIST") and hasattr(mod, "TXT_ARCH_LIST")
                     and isinstance(getattr(mod, "IMG_ARCH_LIST"), set)):

@@ -1625,10 +1625,15 @@ class H3ModelLoaderAny:
             except ImportError:
                 import sys as _sys
                 for _m in list(_sys.modules.values()):
+                    # Name pre-filter - see _find_gguf_loader() in
+                    # h3_gguf_arch.py for why blanket hasattr() probing
+                    # misbehaves on transformers v5.
+                    if _m is None or "gguf" not in (
+                            getattr(_m, "__name__", "") or "").lower():
+                        continue
                     try:
-                        if (_m is not None
-                                and isinstance(getattr(_m, "IMG_ARCH_LIST",
-                                                       None), set)
+                        if (isinstance(getattr(_m, "IMG_ARCH_LIST",
+                                               None), set)
                                 and hasattr(_m, "TXT_ARCH_LIST")):
                             if "minimax_h3" not in _m.IMG_ARCH_LIST:
                                 _m.IMG_ARCH_LIST.add("minimax_h3")
@@ -4462,10 +4467,29 @@ class H3MultishotMemorySampler:
             return _fn(_v, _s, _m)
         _cond_cache = {}  # TE batch: pre-encoded conds for shots 3+
         if continuity == "context_pin":
-            # FAIL FAST on the Motion-Context layout-patch conflict (issue
-            # #18): a community SolAttn fork can own PackedLayout first, and
-            # Motion Context then refuses at the SHOT 2 boundary - after ten
-            # minutes of shot 1. Probe the patch NOW, before any sampling.
+            # FAIL FAST on a broken H3 layout, before any sampling (issue
+            # #18): probe Motion Context's own pre-flight so a bad core or
+            # a foreign layout wrapper fails HERE, not after ten minutes of
+            # shot 1 at the SHOT 2 boundary.
+            #   * 0.3.1 exposes _ensure_layout_patch: installs and
+            #     self-tests its runtime patch.
+            #   * 0.4.0+ exposes _ensure_layout_ok instead (verify-only -
+            #     it runs layout_contract and RAISES on cores older than
+            #     0.34, which 0.4+ requires). Probing either name keeps the
+            #     failure HERE, before any sampling: a user on core 0.33
+            #     who took the 0.4.0 update used to burn ten minutes of
+            #     shot 1 before Motion-Context refused at the shot-2
+            #     boundary (user-reported, 2026-08-27).
+            # 0.4.0+ also carries the pinned audio as a keyframe with its
+            # own audio_latent, and a Ref2VA chain runs that beside our
+            # minimax_refs - so the core must be the one that composes
+            # keyframes+refs itself. That composition arrived with 0.34.0
+            # as MiniMaxH3._cond_latents, which our extra_conds override
+            # defers to (see h3_avbank_probe). Checking for it refuses the
+            # old-core combination by NAME instead of as a mid-render
+            # "shape mismatch [882, 32] vs [956, 32]" (the exact failure
+            # the blanket 0.4.0 refusal in 2.7.2 stood in for; 0.4.0-0.7.x
+            # are supported since the merge defers to the core).
             try:
                 import nodes as _nm_ff
                 _mc_ff = _nm_ff.NODE_CLASS_MAPPINGS.get(
@@ -4473,45 +4497,38 @@ class H3MultishotMemorySampler:
                 if _mc_ff is not None:
                     import sys as _sys_ff
                     _mod_ff = _sys_ff.modules.get(_mc_ff.__module__)
-                    # 0.3.1 exposes _ensure_layout_patch (installs + self-tests
-                    # its runtime patch); 0.4.0 replaced it with
-                    # _ensure_layout_ok (verify-only - and it RAISES on cores
-                    # older than 0.34, which 0.4.0 requires). Probing either
-                    # name keeps the failure HERE, before any sampling: a user
-                    # on core 0.33 who took the 0.4.0 update used to burn ten
-                    # minutes of shot 1 before Motion-Context refused at the
-                    # shot-2 boundary (user-reported, 2026-08-27).
                     _probe = (getattr(_mod_ff, "_ensure_layout_patch", None)
                               or getattr(_mod_ff, "_ensure_layout_ok", None))
                     if callable(_probe):
                         _probe()
-                    # Motion-Context 0.4.0 (2026-08-26) passes its own checks
-                    # but is NOT yet compatible with this sampler: it moved
-                    # the pinned audio from a patched reference block to an
-                    # audio keyframe, and the two row accountings disagree -
-                    # reproduced as "shape mismatch [882, 32] vs [956, 32]"
-                    # at the shot-2 boundary, after shot 1 fully rendered.
-                    # Refuse HERE, by name, until the composition fix lands.
                     if (getattr(_mod_ff, "_ensure_layout_patch", None) is None
                             and getattr(_mod_ff, "_ensure_layout_ok", None)
                             is not None):
-                        raise RuntimeError(
-                            "Motion-Context 0.4.0 detected. Its new pinned-"
-                            "audio mechanism is not yet compatible with this "
-                            "sampler's context_pin (fails at the shot-2 "
-                            "boundary). Install Motion-Context 0.3.1 for now "
-                            "- 0.4.0 support is planned for the next update.")
+                        import comfy.model_base as _mb_ff
+                        _h3_ff = getattr(_mb_ff, "MiniMaxH3", None)
+                        if (_h3_ff is None or not callable(
+                                getattr(_h3_ff, "_cond_latents", None))):
+                            raise RuntimeError(
+                                "Motion-Context 0.4.0+ was detected, but "
+                                "this ComfyUI's MiniMaxH3 does not compose "
+                                "keyframes and references by itself (no "
+                                "_cond_latents in comfy.model_base - this "
+                                "core predates 0.34.0, which 0.4.0+ "
+                                "requires). Update ComfyUI, or install "
+                                "Motion-Context 0.3.1, the last version "
+                                "that patches older cores.")
             except Exception as _ff_e:
                 raise RuntimeError(
                     "context_pin cannot run in this ComfyUI: the Motion-"
                     "Context pre-flight failed (%s). Two usual causes: "
-                    "Motion-Context 0.4.0 on a ComfyUI older than 0.34.0 "
-                    "(0.4.0 requires 0.34 - install Motion-Context 0.3.1 "
-                    "there, or update ComfyUI), or another pack (e.g. a "
-                    "community SolAttn fork) already patched H3's "
-                    "PackedLayout - disable one of the two packs and "
-                    "restart, or switch continuity to 'cut'. Failing NOW "
-                    "instead of after shot 1 renders." % _ff_e)
+                    "Motion-Context 0.4.0+ on a ComfyUI older than 0.34.0 "
+                    "(0.4+ requires 0.34 - update ComfyUI, or use "
+                    "Motion-Context 0.3.1 there), or another pack (e.g. a "
+                    "community SolAttn fork) already broke H3's anchor "
+                    "arithmetic with a PackedLayout patch - disable one of "
+                    "the two packs and restart, or switch continuity to "
+                    "'cut'. Failing NOW instead of after shot 1 renders."
+                    % _ff_e)
         if float(x0_texture_clamp or 0.0) > 0.0:
             # Sampling-time texture clamp (consult 2026-08-23, kimi lever):
             # attenuate the x0-prediction's spatial high band on the LAST
@@ -4809,21 +4826,29 @@ class H3MultishotMemorySampler:
                 # temporal grid). The join is over-determined: position,
                 # exposure and velocity are all specified by real frames.
                 #
-                # Indices 4 and 8 are INTERIOR anchors, which stock comfy
-                # rejects. Our layout patch generalises the math, but it
-                # stands down when ComfyUI-H3-Motion-Context is installed -
-                # and MC's layout patch only serves rows carrying its own
-                # marker, so THESE keyframes fall through to stock and the
-                # chain dies mid-render with "only first/last keyframe
-                # anchors are supported" (user-reported, 2026-08-11). Fail
-                # BEFORE any sampling, with the fix in the message.
+                # Indices 4 and 8 are INTERIOR anchors, which pre-0.34 stock
+                # rejects. The conflict this guards is era-specific:
+                #   * Motion-Context 0.3.x owns PackedLayout with its own
+                #     layout patch and only serves rows carrying its markers,
+                #     so THESE keyframes fall through to stock and the chain
+                #     dies mid-render with "only first/last keyframe anchors
+                #     are supported" (user-reported, 2026-08-11). Refuse.
+                #   * Motion-Context 0.4.0+ patches nothing and requires a
+                #     0.34+ core, which places interior anchors natively -
+                #     no competition, no crash, nothing to refuse.
+                # On any 0.34+ core the native branch below passes either
+                # way, so decide by what actually owns the site.
                 try:
                     from .h3_interior_patch import (_motion_context_present,
-                                                    ensure_interior_keyframes)
+                                                    _motion_context_owns_layout,
+                                                    ensure_interior_keyframes,
+                                                    interior_source)
                 except ImportError:
                     try:
-                        from h3_interior_patch import (
-                            _motion_context_present, ensure_interior_keyframes)
+                        from h3_interior_patch import (_motion_context_present,
+                                                       _motion_context_owns_layout,
+                                                       ensure_interior_keyframes,
+                                                       interior_source)
                     except ImportError:
                         # loose install: the module sits beside this file but
                         # is not importable by name (same fallback as
@@ -4838,17 +4863,21 @@ class H3MultishotMemorySampler:
                         _m = _ilu.module_from_spec(_s)
                         _s.loader.exec_module(_m)
                         _motion_context_present = _m._motion_context_present
+                        _motion_context_owns_layout = \
+                            _m._motion_context_owns_layout
                         ensure_interior_keyframes = _m.ensure_interior_keyframes
-                _mc_pack = _motion_context_present()
-                if _mc_pack:
+                        interior_source = _m.interior_source
+                _ik_ok, _ik_msg = ensure_interior_keyframes(verbose=False)
+                if _ik_ok and interior_source() == "motion-context":
+                    _mc_pack = _motion_context_present()
                     raise ValueError(
                         "continuity=seamless_tail needs interior keyframe "
                         f"anchors, and {_mc_pack} owns that patch site but "
                         "only serves its own nodes - the chain would crash "
                         "mid-render. Use continuity=context_pin (better, and "
                         "it is what that pack is for), or first_frame, or "
-                        "remove that pack to use seamless_tail.")
-                _ik_ok, _ik_msg = ensure_interior_keyframes(verbose=False)
+                        "update that pack to 0.4.0+ (which patches nothing "
+                        "and works alongside this mode) on ComfyUI 0.34+.")
                 if not _ik_ok:
                     raise ValueError(
                         "continuity=seamless_tail needs interior keyframe "

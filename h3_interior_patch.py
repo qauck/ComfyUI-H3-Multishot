@@ -10,9 +10,11 @@ Three outcomes, in the order they are tried:
 
   1. ComfyUI 0.34+  - the engine honours a non-zero `resolved_frame_index`
      itself (`cond_t = cursor + FRAME_RESCALE * index`). Nothing to do.
-  2. ComfyUI-H3-Motion-Context installed - that pack owns the layout site on
-     older cores and its version is a superset (per-row coordinates plus the
-     audio timeline move). It is already required for continuity=context_pin.
+  2. ComfyUI-H3-Motion-Context 0.3.x installed - that pack owned the layout
+     site on older cores and its version was a superset (per-row coordinates
+     plus the audio timeline move). It is (was) already required for
+     continuity=context_pin. Motion-Context 0.4.0+ no longer patches anything
+     and instead REQUIRES ComfyUI 0.34+, so outcome 1 already covers it.
   3. Neither - interior anchors are unavailable and callers are told to
      update ComfyUI or install that pack.
 
@@ -43,7 +45,37 @@ import inspect
 import logging
 
 _MARK = "_h3_interior_keyframes_patched"
-_state = {"done": False, "ok": False, "msg": ""}
+_state = {"done": False, "ok": False, "msg": "", "how": ""}
+
+
+def interior_source():
+    """How interior anchors are provided in this install, once
+    ensure_interior_keyframes has run: "native" (ComfyUI 0.34+),
+    "motion-context" (that pack's 0.3.x layout patch owns the site) or ""
+    (nothing / not decided yet)."""
+    return _state["how"]
+
+
+def _motion_context_owns_layout():
+    """Whether the installed Motion-Context actually wraps PackedLayout.
+
+    0.3.x did: it installed a runtime layout patch and only served rows
+    carrying its own markers, so foreign interior anchors fell through to
+    stock and crashed mid-render. 0.4.0 dropped the patch entirely -
+    ComfyUI 0.34+ places any anchor natively - and nothing competes for
+    the site any more. Detection is by loaded module, not folder name: the
+    attribute pair (MiniMaxH3MotionContext + _ensure_layout_patch) only
+    ever existed in the patch-owning releases."""
+    import sys
+    for _mod in list(sys.modules.values()):
+        try:
+            if (_mod is not None
+                    and hasattr(_mod, "MiniMaxH3MotionContext")
+                    and hasattr(_mod, "_ensure_layout_patch")):
+                return True
+        except Exception:
+            continue
+    return False
 
 
 def _motion_context_present():
@@ -104,6 +136,7 @@ def ensure_interior_keyframes(verbose=True):
         _native = False
     if _native:
         _state["ok"] = True
+        _state["how"] = "native"
         _state["msg"] = ("standing down: this ComfyUI places interior keyframe "
                          "anchors natively, so no layout patch is required.")
         if verbose:
@@ -111,8 +144,9 @@ def ensure_interior_keyframes(verbose=True):
         return True, _state["msg"]
 
     _mc = _motion_context_present()
-    if _mc:
+    if _mc and _motion_context_owns_layout():
         _state["ok"] = True
+        _state["how"] = "motion-context"
         _state["msg"] = (
             f"standing down: {_mc} is installed and owns the keyframe layout "
             f"patch (its version is a superset). Interior anchors come from "
@@ -159,17 +193,22 @@ def ensure_interior_keyframes(verbose=True):
     # two places that can provide it without recompiling anything:
     #   * ComfyUI 0.34+, which places interior anchors natively (the branch
     #     at the top of this function), or
-    #   * ComfyUI-H3-Motion-Context, which owns the layout patch on older
-    #     cores and is already required for continuity=context_pin.
+    #   * Motion-Context 0.3.x, which owned the layout patch on older cores.
+    #     Motion-Context 0.4.0+ dropped that patch and REQUIRES a 0.34+ core,
+    #     so finding only a 0.4+ pack here means the core is the problem.
     # Anchors at frame 0 and the last frame are stock behaviour and keep
     # working on every core, patch or no patch.
     _state["msg"] = (
         "interior keyframe anchors need either ComfyUI 0.34+ (which places "
-        "them natively) or the ComfyUI-H3-Motion-Context pack (which places "
-        "them on older cores). This ComfyUI is older than 0.34 and that pack "
-        "is not installed, so interior anchors are unavailable - update "
-        "ComfyUI or install that pack. Anchors at the first and last frame "
-        "work normally either way.")
+        "them natively) or Motion-Context 0.3.x (which places them on older "
+        "cores). This ComfyUI is older than 0.34"
+        + (f", and {_mc} is 0.4.0+ - which relies on a 0.34+ core instead of "
+           "patching one" if _mc else " and that pack is not installed")
+        + ", so interior anchors are unavailable - update ComfyUI"
+        + (", or use Motion-Context 0.3.1 there" if _mc else
+           ", or install Motion-Context 0.3.1 (the last version that patches "
+           "older cores)")
+        + ". Anchors at the first and last frame work normally either way.")
     if verbose:
         logging.info("[H3Keyframes] " + _state["msg"])
     return False, _state["msg"]

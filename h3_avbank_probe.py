@@ -10,19 +10,37 @@ appending, so the packed sequence has more cond rows than latents. This module
 monkey-patches extra_conds to MERGE (keyframes first, matching the layout's
 segment order), and adds H3KeyframeInject.
 
-OWNERSHIP - this site is shared with ComfyUI-H3-Motion-Context. Their
-patch_payload.py wraps the same method for the same reason and REFUSES to
-stack on an unrecognised wrapper: if we get here first, their pack errors out
-and continuity=context_pin dies (user-reported, 2026-08-11). Their detection
-honours a shared marker ABI - a wrapper carrying
-`_h3_motion_context_payload_patch = True` is recognised as a compatible copy
-and they stand down. So this wrapper:
+OWNERSHIP - this site was shared with ComfyUI-H3-Motion-Context up to its
+0.3.1. That pack's patch_payload.py wrapped the same method for the same
+reason and REFUSED to stack on an unrecognised wrapper: if we got here first,
+their pack errored out and continuity=context_pin died (user-reported,
+2026-08-11). Their detection honoured a shared marker ABI - a wrapper
+carrying `_h3_motion_context_payload_patch = True` is recognised as a
+compatible copy and they stand down. So this wrapper:
 
-  1. does everything their wrapper does (video merge + audio latents +
+  1. does everything their wrapper did (video merge + audio latents +
      frame_count passthrough, for ANY keyframes+refs graph - theirs only
-     fires on payloads carrying their marker keys), and
-  2. declares the marker, so whichever pack loads first owns the site and
-     the other stands down cleanly. Load order stops mattering.
+     fired on payloads carrying their marker keys), and
+  2. declares the marker, so with a 0.3.x-era Motion-Context (or a fork
+     vendoring its patch) whichever pack loads first owns the site and the
+     other stands down cleanly. Load order stops mattering.
+
+Motion-Context 0.4.0+ no longer patches this method at all - ComfyUI 0.34+
+composes keyframes and references natively - but the marker stays declared:
+a mixed install (0.3.x-era fork here, 0.4+ there) still has to coexist.
+
+THE KEYFRAME-AUDIO RULE: Motion-Context 0.4+ carries its pinned audio as a
+KEYFRAME with its own audio_latent (fractional, negative index), and a
+Ref2VA chain has refs on the same conditioning, so this wrapper runs on
+those graphs. The 2.7.2 body rebuilt cond_audio_latents from refs only,
+which dropped the audio-keyframe rows the layout had already allocated -
+reproduced as "shape mismatch [882, 32] vs [956, 32]" at the shot-2
+boundary after shot 1 fully rendered. Since ComfyUI 0.34.0 the core itself
+builds these lists (MiniMaxH3._cond_latents, keyframes then references,
+keyframe audio included); whenever that helper exists we delegate to it, so
+the override can never disagree with the row arithmetic that made the rows.
+On older cores the local rebuild stands, extended to keyframe audio too -
+a no-op there, because nothing on the old layout gives a keyframe audio.
 """
 
 import comfy.model_base as _mb
@@ -58,14 +76,26 @@ def _apply_merge_patch():
                   "latents may be overwritten by refs", flush=True)
             return out
         # layout packs keyframe cond rows FIRST, then ref rows - the latent
-        # list must match that order
+        # list must match that order. ComfyUI 0.34+ already composed exactly
+        # these lists for the rows it built (see the keyframe-audio rule in
+        # the module docstring): delegate to the same helper so our override
+        # is the core's own arithmetic, never a re-derivation of it.
+        _cl = getattr(self, "_cond_latents", None)
+        if callable(_cl):
+            payload.update(_cl(kf, refs))
+            return out
         payload["cond_video_latents"] = (
             [k["latent"] for k in kf if "latent" in k]
             + [r["latent"] for r in refs if "latent" in r])
         # audio reference latents ride the same payload (Motion-Context's
-        # timeline audio ref depends on this; harmless when absent)
-        aud = [r["audio_latent"] for r in refs
-               if r.get("audio_latent") is not None]
+        # timeline audio ref depends on this; harmless when absent).
+        # Keyframe audio first, mirroring the layout's row order - on the
+        # old layout (the only core that reaches this branch) keyframes
+        # carry audio in practice never, so this matches the pre-0.4 list.
+        aud = ([k["audio_latent"] for k in kf
+                if k.get("audio_latent") is not None]
+               + [r["audio_latent"] for r in refs
+                  if r.get("audio_latent") is not None])
         if aud:
             payload["cond_audio_latents"] = aud
         # frame_count only when the graph supplied one - overwriting a value
